@@ -19,11 +19,10 @@
 use std::error::Error;
 use std::io::{Write, stdout};
 
-use antiferro_pretty::Pretty;
 use rand::rngs::ChaCha20Rng;
 use tenferro_cpu::CpuEngine;
 use tenferro_einsum::EinsumOps;
-use tenferro_runtime::{CoreOps, TypedTensor};
+use tenferro_runtime::{CoreOps, SliceConfig, TypedTensor};
 
 use crate::model::{Fablock, Fconv, Fmodel, Frblock, Frcblock};
 use crate::util::{
@@ -83,40 +82,40 @@ fn calc_frcblock(
 }
 
 fn calc_fablock(
-    tensor: &TypedTensor<f32>,
+    x: &TypedTensor<f32>, // [num_x, num_y, num_c, num_n]
     context: &TypedTensor<f32>,
     fablock: &Fablock,
     backend: &mut CpuEngine,
 ) -> Result<TypedTensor<f32>, Box<dyn Error>> {
-    let tmp = groupnorm_micro(tensor, &fablock.g1, &fablock.t1, 32, backend)?;
     // TODO: I just noticed the reference implementation has eps=1e-6 here, not usual 1e-5.
     // I totally missed that in my Julia version.
     // This may be the true cause of the slight calculation error in my Julia version!
     // I believe it won't affect the result image drastically, though.
 
-    let tmp = conv11(&tmp, &fablock.wc1, &fablock.bc1, backend)?;
+    let num_x = x.shape()[0];
+    let num_y = x.shape()[1];
+    let num_c = x.shape()[2];
+    let num_n = x.shape()[3];
 
-    let tmp2 = layernorm(&tmp, &fablock.g2, &fablock.t2, backend)?;
+    let y = groupnorm_micro(x, &fablock.g1, &fablock.t1, 32, backend)?; // [num_x, num_y, num_c, num_n]
+    let y = conv11(&y, &fablock.wc1, &fablock.bc1, backend)?; // [num_x, num_y, num_c, num_n]
 
-    let num_c1 = fablock.w21.shape()[0];
-    let zero_vector = TypedTensor::<f32>::from_vec_col_major(vec![], vec![0.0])?;
-    let zero_vector = zero_vector.broadcast_in_dim(&[num_c1], &[], backend)?;
-    let tmp2 = self_attention(
-        &tmp2,
+    let z = y.layer_norm(2, Some(&fablock.g2), Some(&fablock.t2), 1.0e-5, backend)?; // [num_x, num_y, num_c, num_n]
+    let z = self_attention(
+        &z,
         &fablock.w21,
-        &zero_vector,
+        &TypedTensor::<f32>::zeros(vec![fablock.w21.shape()[0]])?,
         &fablock.w22,
         &fablock.b22,
         8,
         backend,
-    )?;
+    )?; // [num_x, num_y, num_c, num_n]
 
-    let tmp = tmp.add(&tmp2, backend)?;
+    let y = y.add(&z, backend)?;
 
-    let tmp2 = layernorm(&tmp, &fablock.g3, &fablock.t3, backend)?;
-
-    let tmp2 = cross_attention(
-        &tmp2,
+    let z = layernorm(&y, &fablock.g3, &fablock.t3, backend)?;
+    let z = cross_attention(
+        &z,
         context,
         &fablock.w31q,
         &fablock.w31k,
@@ -127,48 +126,44 @@ fn calc_fablock(
         backend,
     )?;
 
-    let tmp = tmp.add(&tmp2, backend)?;
+    let y = y.add(&z, backend)?;
 
-    let tmp2 = layernorm(&tmp, &fablock.g4, &fablock.t4, backend)?; // [x, y, c, n]
+    let z = layernorm(&y, &fablock.g4, &fablock.t4, backend)?; // [num_x, num_y, num_c, num_n]
+    let z = [&fablock.w41, &z].einsum("dc,xycn->xydn", backend)?; // [num_x, num_y, num_d, num_n]
+    let num_d = z.shape()[2];
+    let z = z.add(&fablock.b41.reshape(&[1, 1, num_d, 1], backend)?, backend)?; // [num_x, num_y, num_d, num_n]
 
-    let num_d = fablock.b41.shape()[0];
-    let b41 = fablock.b41.reshape(&[1, 1, 1, num_d], backend)?; // [1, 1, 1, d]
-    let tmp2 = [&fablock.w41, &tmp2]
-        .einsum("dc,xycn->xynd", backend)? // [x, y, n, d]
-        .add(&b41, backend)?; // [x, y, n, d]
+    // num_e is num_d÷2.
 
-    // chunk split for dimension d into half
-    let num_x = tmp2.shape()[0];
-    let num_y = tmp2.shape()[1];
-    let num_n = tmp2.shape()[2];
-    let num_e = num_d / 2;
-    let mut chunks = tmp2.host_data()?.chunks(num_x * num_y * num_n * num_e); // as if [2][x, y, n, e]
+    let w = z.slice(
+        SliceConfig {
+            starts: vec![0, 0, num_d / 2, 0],
+            limits: vec![num_x, num_y, num_d, num_n],
+            strides: vec![1, 1, 1, 1],
+        },
+        backend,
+    )?; // [num_x, num_y, num_e, num_n]
+    let w = gelu(&w, backend)?; // [num_x, num_y, num_e, num_n]
 
-    let tmp2 = TypedTensor::<f32>::from_vec_col_major(
-        vec![num_x, num_y, num_n, num_e],
-        chunks.next().unwrap().to_vec(),
-    )?; // [x, y, n, e]
-    let tmp3 = TypedTensor::<f32>::from_vec_col_major(
-        vec![num_x, num_y, num_n, num_e],
-        chunks.next().unwrap().to_vec(),
-    )?; // [x, y, n, e]
+    let z = z.slice(
+        SliceConfig {
+            starts: vec![0, 0, 0, 0],
+            limits: vec![num_x, num_y, num_d / 2, num_n],
+            strides: vec![1, 1, 1, 1],
+        },
+        backend,
+    )?; // [num_x, num_y, num_e, num_n]
+    let z = z.mul(&w, backend)?; // [num_x, num_y, num_e, num_n]
 
-    let tmp3 = gelu(&tmp3, backend)?; // [x, y, n, e]
-    let tmp2 = tmp2.mul(&tmp3, backend)?; // [x, y, n, e]
+    let z = [&fablock.w42, &z].einsum("ce,xyen->xycn", backend)?; // [num_x, num_y, num_c, num_n]
+    let z = z.add(&fablock.b42.reshape(&[1, 1, num_c, 1], backend)?, backend)?; // [num_x, num_y, num_c, num_n]
 
-    let num_c = fablock.b42.shape()[0];
-    let b42 = fablock.b42.reshape(&[1, 1, num_c, 1], backend)?; // [1, 1, c, 1]
-    let tmp2 = [&fablock.w42, &tmp2]
-        .einsum("ce,xyne->xycn", backend)? // [x, y, c, n]
-        .add(&b42, backend)?; // [x, y, c, n]
+    let y = y.add(&z, backend)?;
+    let y = conv11(&y, &fablock.wc4, &fablock.bc4, backend)?;
 
-    let tmp = tmp.add(&tmp2, backend)?;
+    let x = x.add(&y, backend)?;
 
-    let tmp = conv11(&tmp, &fablock.wc4, &fablock.bc4, backend)?;
-
-    let tensor = tensor.add(&tmp, backend)?;
-
-    Ok(tensor)
+    Ok(x)
 }
 
 fn cat(
